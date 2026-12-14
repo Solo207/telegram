@@ -370,12 +370,12 @@ async function resolveTargets(acct, chatIds, chatNames) {
   }
 
   if (chatNames.length) {
-    const needles = chatNames.map((n) => n.toLowerCase());
+    const needles = chatNames.map(normalizeText);
     const dialogs = await acct.client.getDialogs({ limit: MAX_NAME_LOOKUP });
     for (const d of dialogs) {
       const title = d.title || d.name || '';
       if (!d.inputEntity || !title) continue;
-      const lower = title.toLowerCase();
+      const lower = normalizeText(title);
       if (needles.some((n) => lower.includes(n))) {
         const key = String(d.id);
         if (!targets.has(key)) targets.set(key, { key, peer: d.inputEntity, title });
@@ -873,19 +873,32 @@ async function chatExtras(acct, d) {
   return { type, description, memberCount };
 }
 
-// Finds dialogs whose title contains the name. Exact title matches are listed first.
+// Makes titles and search text comparable. Maps styled letters (bold, italic, script,
+// double-struck, circled, squared, fullwidth) to plain letters, removes accents,
+// combining marks and zero-width characters, and lowercases.
+function normalizeText(s) {
+  return String(s || '')
+    .normalize('NFKC')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')                  // accents and combining decorations
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')   // zero-width characters
+    .normalize('NFKC')
+    .toLowerCase();
+}
+
+// Finds dialogs whose title contains the name, ignoring font style. Exact matches come first.
 async function findChats(acct, name) {
-  const lower = name.toLowerCase();
+  const needle = normalizeText(name);
   const dialogs = await acct.client.getDialogs({ limit: MAX_NAME_LOOKUP });
   const hits = [];
   for (const d of dialogs) {
-    const title = d.title || d.name || '';
-    if (!title || !d.inputEntity) continue;
-    if (title.toLowerCase().includes(lower)) hits.push(d);
+    const rawTitle = d.title || d.name || '';
+    if (!rawTitle || !d.inputEntity) continue;
+    const title = normalizeText(rawTitle);
+    if (title.includes(needle)) hits.push({ d, exact: title === needle });
   }
-  const rank = (d) => ((d.title || d.name || '').toLowerCase() === lower ? 0 : 1);
-  hits.sort((a, b) => rank(a) - rank(b));
-  return hits;
+  hits.sort((a, b) => Number(b.exact) - Number(a.exact));
+  return hits.map((h) => h.d);
 }
 
 async function lookupChats(acct, name) {
