@@ -832,6 +832,126 @@ function startWatchdog() {
   }, WATCHDOG_INTERVAL_MS);
 }
 
+/* ------------------------------ chat lookup ------------------------------ */
+
+const MAX_CHAT_RESULTS = 10; // chats returned per request (member counts cost one Telegram request each)
+
+// Telegram entity -> readable chat type
+function chatTypeOf(entity) {
+  switch (entity?.className) {
+    case 'User':
+      return 'private';
+    case 'Chat':
+      return 'group';
+    case 'Channel':
+      return entity.megagroup ? 'supergroup' : 'channel';
+    default:
+      return 'unknown';
+  }
+}
+
+// Adds description and member count when Telegram allows it. On failure both stay null.
+async function chatExtras(acct, d) {
+  const type = chatTypeOf(d.entity);
+  let description = null;
+  let memberCount = null;
+  try {
+    if (type === 'supergroup' || type === 'channel') {
+      const full = await acct.client.invoke(
+        new Api.channels.GetFullChannel({ channel: d.inputEntity }),
+      );
+      description = full.fullChat?.about || null;
+      memberCount = full.fullChat?.participantsCount ?? null;
+    } else if (type === 'group') {
+      const full = await acct.client.invoke(
+        new Api.messages.GetFullChat({ chatId: d.entity.id }),
+      );
+      description = full.fullChat?.about || null;
+      memberCount = full.fullChat?.participants?.participants?.length ?? null;
+    }
+  } catch (_) {}
+  return { type, description, memberCount };
+}
+
+// Finds dialogs whose title contains the name. Exact title matches are listed first.
+async function findChats(acct, name) {
+  const lower = name.toLowerCase();
+  const dialogs = await acct.client.getDialogs({ limit: MAX_NAME_LOOKUP });
+  const hits = [];
+  for (const d of dialogs) {
+    const title = d.title || d.name || '';
+    if (!title || !d.inputEntity) continue;
+    if (title.toLowerCase().includes(lower)) hits.push(d);
+  }
+  const rank = (d) => ((d.title || d.name || '').toLowerCase() === lower ? 0 : 1);
+  hits.sort((a, b) => rank(a) - rank(b));
+  return hits;
+}
+
+async function lookupChats(acct, name) {
+  const hits = await findChats(acct, name);
+  const matches = [];
+  for (const d of hits.slice(0, MAX_CHAT_RESULTS)) {
+    const chatId = String(d.id);
+    const extras = await chatExtras(acct, d);
+    matches.push({
+      accountLabel: acct.label,
+      accountId: acct.id,
+      chatId,
+      title: d.title || d.name || null,
+      username: d.entity?.username || null,
+      type: extras.type,
+      description: extras.description,
+      memberCount: extras.memberCount,
+      unreadCount: d.unreadCount ?? 0,
+      lastMessageAt: toWATIso(d.date),
+      tracked: isTracked(acct, chatId), // true for every chat when TRACKED_CHAT_IDS is empty
+    });
+  }
+  return { totalMatches: hits.length, matches };
+}
+
+// GET /chat?name=...[&account=label|all]
+// Finds chats whose title contains the name and returns their details.
+app.get('/chat', async (req, res) => {
+  const name = String(req.query.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'name is required' });
+
+  let which;
+  if (req.query.account === 'all') {
+    which = accounts;
+  } else {
+    const acct = pickAccount(req.query.account);
+    if (!acct) return unknownAccount(res, req.query.account);
+    which = [acct];
+  }
+
+  const matches = [];
+  const errors = [];
+  let totalMatches = 0;
+
+  for (const acct of which) {
+    try {
+      const r = await lookupChats(acct, name);
+      totalMatches += r.totalMatches;
+      matches.push(...r.matches);
+    } catch (e) {
+      console.error(`[${acct.label}] chat lookup failed:`, e.message);
+      errors.push({ accountLabel: acct.label, error: e.message });
+    }
+  }
+
+  res.json({
+    ok: true,
+    query: name,
+    count: matches.length,
+    totalMatches,
+    truncated: totalMatches > matches.length,
+    matches,
+    errors,
+  });
+});
+
 /* ---------------------------------- boot ---------------------------------- */
 
 (async () => {
