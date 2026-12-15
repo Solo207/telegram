@@ -591,20 +591,109 @@ async function postToN8n(payload) {
   }
 }
 
-// New message -> { type: "text", ... }
+/* ------------------------------ new message delivery ------------------------------ */
+// Live updates can stop reaching a chat while the connection stays up. Each account records
+// the highest message ID sent per chat. A poller checks recent chats and sends any newer
+// messages the live updates missed. Whichever path sees a message first claims it.
+
+const CATCHUP_INTERVAL_MS = (Number(env.CATCHUP_INTERVAL_SECONDS) || 30) * 1000;
+const lastSentId = new Map(); // "accountKey:bareChatId" -> highest message ID sent
+
+// Returns true if the message is newer than anything sent for its chat, and records it.
+// Synchronous, so the live path and the poller cannot both claim the same message.
+function claimMessage(acct, chatId, messageId) {
+  const k = `${acct.key}:${bareChatId(chatId)}`;
+  const last = lastSentId.get(k) ?? 0;
+  if (Number(messageId) <= last) return false;
+  lastSentId.set(k, Number(messageId));
+  return true;
+}
+
+async function handleNewMessage(acct, m, recovered) {
+  const title = await chatTitleOf(m);
+  const summary = summarize(acct, m, title);
+  remember(acct, summary);      // only stored if the chat is tracked
+  keepMedia(acct, m, summary);  // background; not awaited
+  await postToN8n({ type: 'text', recovered, ...summary });
+}
+
+// Live new message -> { type: "text", recovered: false, ... }
 async function onNewMessage(acct, event) {
   try {
     const m = event.message;
-    const title = await chatTitleOf(m);
-    const summary = summarize(acct, m, title);
-    remember(acct, summary);      // only stored if the chat is tracked
-    keepMedia(acct, m, summary);  // background; not awaited
-    await postToN8n({ type: 'text', ...summary });
+    if (!claimMessage(acct, String(m.chatId), m.id)) return;
+    await handleNewMessage(acct, m, false);
   } catch (e) {
     console.error(`[${acct.label}] onNewMessage error:`, e);
   }
 }
 
+// Fetches recent chats and sends messages newer than the last one sent.
+// With baseline: true, it only records the current top message of each chat and sends nothing.
+async function catchUp(acct, { baseline = false } = {}) {
+  const dialogs = await acct.client.getDialogs({ limit: 100 });
+
+  for (const d of dialogs) {
+    const top = d.message?.id;
+    if (!d.inputEntity || !top) continue;
+
+    const chatId = String(d.id);
+    const k = `${acct.key}:${bareChatId(chatId)}`;
+
+    if (baseline) {
+      lastSentId.set(k, Math.max(lastSentId.get(k) ?? 0, top));
+      continue;
+    }
+    // A chat not seen at startup starts from its current top message.
+    if (!lastSentId.has(k)) {
+      lastSentId.set(k, top);
+      continue;
+    }
+    if (top <= lastSentId.get(k)) continue;
+
+    const missed = [];
+    try {
+      for await (const m of acct.client.iterMessages(d.inputEntity, {
+        minId: lastSentId.get(k),
+        limit: 50,
+      })) {
+        if (m?.id) missed.push(m);
+      }
+    } catch (e) {
+      console.error(`[${acct.label}] catch-up read failed for ${d.title || chatId}:`, e.message);
+      continue;
+    }
+
+    missed.sort((a, b) => a.id - b.id);
+    let sent = 0;
+    for (const m of missed) {
+      if (!claimMessage(acct, chatId, m.id)) continue;
+      await handleNewMessage(acct, m, true);
+      sent++;
+    }
+    if (sent) {
+      console.log(`[${acct.label}] recovered ${sent} missed message(s) in ${d.title || chatId}`);
+    }
+  }
+}
+
+function startCatchUp() {
+  for (const acct of accounts) {
+    let busy = false;
+    setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        await catchUp(acct);
+      } catch (e) {
+        console.error(`[${acct.label}] catch-up failed:`, e.message);
+      } finally {
+        busy = false;
+      }
+    }, CATCHUP_INTERVAL_MS);
+  }
+  console.log(`Catch-up poll every ${CATCHUP_INTERVAL_MS / 1000} seconds`);
+}
 const snapshot = (s) => ({
   messageId: s.messageId,
   text: s.text,
@@ -1218,6 +1307,11 @@ function startWatchdog() {
 
     await warmEntityCache(acct);
 
+    // Record the current top message of each chat before live handlers start.
+    await catchUp(acct, { baseline: true }).catch((e) =>
+      console.error(`[${acct.label}] baseline failed:`, e.message),
+    );
+
     acct.client.addEventHandler((event) => onNewMessage(acct, event), new NewMessage({}));
     acct.client.addEventHandler(
       (update) => onRawEdit(acct, update),
@@ -1232,6 +1326,7 @@ function startWatchdog() {
   // Fill the cache in the background so the server starts answering right away.
   for (const acct of accounts) prefillCache(acct);
 
+  startCatchUp();
   startWatchdog();
 
   const server = app.listen(Number(PORT), () => console.log(`HTTP API listening on :${PORT}`));
