@@ -1,6 +1,9 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const express = require('express');
 const bigInt = require('big-integer');
 const { TelegramClient, Api, utils } = require('telegram');
@@ -16,7 +19,10 @@ const {
   N8N_WEBHOOK_SECRET = '',
   SELF_URL = '', // URL n8n should use to reach this service, e.g. http://project_tg-gateway:3000
   MAX_DOWNLOAD_MB = '50',
-  MSG_CACHE_SIZE = '5000', // tracked messages remembered for delete/edit reporting (all accounts)
+  MSG_CACHE_SIZE = '5000',   // tracked messages remembered (all accounts)
+  CACHE_TTL_MINUTES = '30',  // reportable for this long after first seen; deleted content stays this long after deletion
+  MEDIA_CACHE_MAX_MB = '20', // media larger than this is not kept for deletion reports
+  MEDIA_CACHE_DIR = path.join(os.tmpdir(), 'tg-gateway-media'),
   PREFILL_DIALOGS = '30',
   PREFILL_PER_CHAT = '10',
   PORT = '3000',
@@ -28,6 +34,8 @@ if (!API_KEY) {
 }
 
 const NUMERIC_ID_RE = /^-?\d+$/;
+const CACHE_TTL_MS = (Number(CACHE_TTL_MINUTES) || 30) * 60 * 1000;
+const MEDIA_CACHE_MAX_BYTES = (Number(MEDIA_CACHE_MAX_MB) || 20) * 1024 * 1024;
 
 /* ------------------------------ chat ID helpers ------------------------------ */
 
@@ -60,7 +68,6 @@ function isTracked(acct, chatId) {
 
 /* ------------------------------ account setup ------------------------------ */
 
-// Reads TG_SESSION_1, TG_SESSION_2, ... Plain TG_SESSION still works as a single account.
 function readAccountConfigs() {
   const nums = Object.keys(env)
     .map((k) => /^TG_SESSION_(\d+)$/.exec(k))
@@ -101,7 +108,7 @@ function buildAccounts() {
     return {
       key: String(i + 1),
       label: cfg.label,
-      id: null,         // Telegram user ID, filled in after login
+      id: null, // Telegram user ID, filled in after login
       connected: false,
       tracked: parseTrackedIds(cfg.trackedRaw, cfg.label),
       dialogsWarmed: false,
@@ -208,15 +215,15 @@ function summarize(acct, m, chatTitle) {
   const type = mediaType(m);
   const fwd = m.fwdFrom;
   return {
-    accountLabel: acct.label,   // which account received this event
-    accountId: acct.id,         // that account's Telegram user ID
+    accountLabel: acct.label,
+    accountId: acct.id,
     messageId: m.id,
     chatId,
     chatTitle: chatTitle || null,
     senderId: m.senderId ? String(m.senderId) : null,
     out: !!m.out,
-    date: m.date,               // Unix seconds (UTC), kept for sorting
-    sentAt: toWATIso(m.date),   // Nigerian time, e.g. "2026-11-14T10:32:05+01:00"
+    date: m.date,              // Unix seconds (UTC), kept for sorting
+    sentAt: toWATIso(m.date),  // Nigerian time, e.g. "2026-11-14T10:32:05+01:00"
     text: m.message || '',
     hasMedia: !!type,
     mediaType: type,
@@ -259,35 +266,113 @@ function peerIdOf(peer) {
 }
 
 /* ------------------------------ message cache ------------------------------ */
-// Telegram does not send the text of deleted messages, and edit events carry only the new text.
+// Telegram doesn't send the text of deleted messages, and edit events carry only the new text.
 // This cache keeps recent messages from tracked chats, per account, so we can report what they said.
-// Lives in memory and is lost on restart.
+// Entries expire after CACHE_TTL_MINUTES. A deleted message's content and media stay available
+// for the same period after deletion. Everything lives in memory and is lost on restart.
 
 const MSG_CACHE_LIMIT = Number(MSG_CACHE_SIZE) || 5000;
-const messageCache = new Map(); // "accountKey:chatId:messageId" -> summarized message
+const messageCache = new Map(); // "accountKey:chatId:messageId" -> entry
 
 const cacheKey = (acctKey, chatId, messageId) => `${acctKey}:${chatId}:${messageId}`;
+
+// Drops an entry and deletes its media file from disk.
+function dropEntry(key) {
+  const entry = messageCache.get(key);
+  if (entry?.mediaFile?.path) fs.rm(entry.mediaFile.path, { force: true }, () => {});
+  messageCache.delete(key);
+}
+
+// Removes entries whose retention window has passed.
+function sweepCache() {
+  const now = Date.now();
+  for (const [key, entry] of messageCache) {
+    if (entry.expiresAt <= now) dropEntry(key);
+  }
+}
+setInterval(sweepCache, 60 * 1000).unref();
+
+fs.mkdirSync(MEDIA_CACHE_DIR, { recursive: true });
 
 function remember(acct, summary) {
   if (!summary || !summary.chatId || !summary.messageId) return;
   if (!isTracked(acct, summary.chatId)) return;
   const key = cacheKey(acct.key, summary.chatId, summary.messageId);
+  const prev = messageCache.get(key);
   messageCache.delete(key); // re-insert so this entry counts as the newest
-  messageCache.set(key, { ...summary, _acct: acct.key });
+  messageCache.set(key, {
+    ...summary,
+    _acct: acct.key,
+    expiresAt: prev?.expiresAt ?? Date.now() + CACHE_TTL_MS,
+    mediaFile: prev?.mediaFile ?? null,
+    deletedAt: prev?.deletedAt ?? null,
+  });
   while (messageCache.size > MSG_CACHE_LIMIT) {
-    messageCache.delete(messageCache.keys().next().value); // evict the oldest
+    dropEntry(messageCache.keys().next().value); // evict the oldest
   }
 }
 
-// With a chatId: the one cached message, or null.
-// Without a chatId: every cached message with that ID from this account, as an array.
+// Downloads media from a new tracked message so it can be served after deletion.
+// Runs in the background; failures are logged and ignored.
+async function keepMedia(acct, m, summary) {
+  if (!summary.hasMedia || !isTracked(acct, summary.chatId)) return;
+  if (m.file?.size && Number(m.file.size) > MEDIA_CACHE_MAX_BYTES) return;
+
+  const key = cacheKey(acct.key, summary.chatId, summary.messageId);
+  if (!messageCache.has(key)) return;
+
+  try {
+    const buffer = await acct.client.downloadMedia(m, {});
+    if (!buffer) return;
+
+    const current = messageCache.get(key);
+    if (!current) return; // expired or evicted while downloading
+
+    const ext = m.file?.ext || (m.photo ? '.jpg' : '');
+    const safeName = key.replace(/[^A-Za-z0-9_-]/g, '_') + ext;
+    const filePath = path.join(MEDIA_CACHE_DIR, safeName);
+    await fs.promises.writeFile(filePath, buffer);
+
+    current.mediaFile = {
+      path: filePath,
+      fileName: m.file?.name || safeName,
+      mimeType: m.file?.mimeType || (m.photo ? 'image/jpeg' : 'application/octet-stream'),
+      size: buffer.length,
+    };
+  } catch (e) {
+    console.error(`[${acct.label}] media cache failed:`, e.message);
+  }
+}
+
+// Returns the cached entry for a message in one chat, or for every chat when chatId is empty.
+// Deleted entries are excluded so the same deletion is not reported twice.
 function findCached(acct, chatId, messageId) {
-  if (chatId) return messageCache.get(cacheKey(acct.key, chatId, messageId)) || null;
+  sweepCache();
+  if (chatId) {
+    const v = messageCache.get(cacheKey(acct.key, chatId, messageId));
+    return v && !v.deletedAt ? v : null;
+  }
   const hits = [];
   for (const v of messageCache.values()) {
-    if (v._acct === acct.key && String(v.messageId) === String(messageId)) hits.push(v);
+    if (v._acct === acct.key && !v.deletedAt && String(v.messageId) === String(messageId)) hits.push(v);
   }
   return hits;
+}
+
+// Finds an entry for /cached-media, including deleted ones, matching the chat by bare ID.
+function findCachedForMedia(acct, chatId, messageId) {
+  sweepCache();
+  const target = bareChatId(chatId);
+  for (const v of messageCache.values()) {
+    if (
+      v._acct === acct.key &&
+      String(v.messageId) === String(messageId) &&
+      bareChatId(v.chatId) === target
+    ) {
+      return v;
+    }
+  }
+  return null;
 }
 
 // Loads recent messages from tracked chats into the cache at startup, in the background.
@@ -312,21 +397,34 @@ async function prefillCache(acct) {
   }
 }
 
+/* ------------------------------ text matching ------------------------------ */
+
+// Makes titles and search text comparable. Maps styled letters (bold, italic, script,
+// double-struck, circled, squared, fullwidth) to plain letters, removes accents,
+// combining marks and zero-width characters, and lowercases.
+function normalizeText(s) {
+  return String(s || '')
+    .normalize('NFKC')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .normalize('NFKC')
+    .toLowerCase();
+}
+
 /* ------------------------------ history helpers ------------------------------ */
 
 const MAX_HISTORY_LIMIT = 500; // max messages returned per request
 const MAX_HISTORY_SCAN = 5000; // max messages examined per targeted chat
 const MAX_DIALOGS = 50;        // chats searched when no filter is given
-const MAX_NAME_LOOKUP = 300;   // dialogs loaded when matching chatNames
+const MAX_NAME_LOOKUP = 300;   // dialogs loaded when matching names
 const MAX_SCAN_PER_CHAT = 500; // messages examined per chat in all-chats mode, when filtering by sender
 
-// Accepts undefined, null, a single value, or an array. Always returns an array.
 function toList(v) {
   if (v === undefined || v === null || v === '') return [];
   return Array.isArray(v) ? v : [v];
 }
 
-// [123, "456"] -> Set("123", "456"). Missing, null or empty -> null (no sender filter).
 function parseSenderIds(input) {
   const ids = toList(input).map((v) => String(v).trim()).filter(Boolean);
   if (!ids.length) return null;
@@ -335,7 +433,6 @@ function parseSenderIds(input) {
   return new Set(ids);
 }
 
-// Returns a de-duplicated array of numeric chat ID strings.
 function parseChatIds(input) {
   const ids = toList(input).map((v) => String(v).trim()).filter(Boolean);
   const bad = ids.find((id) => !NUMERIC_ID_RE.test(id));
@@ -343,7 +440,6 @@ function parseChatIds(input) {
   return [...new Set(ids)];
 }
 
-// Returns an array of non-empty chat-name strings.
 function parseChatNames(input) {
   return toList(input).map((v) => String(v).trim()).filter(Boolean);
 }
@@ -352,7 +448,6 @@ function clampLimit(raw) {
   return Math.min(Math.max(parseInt(raw, 10) || 20, 1), MAX_HISTORY_LIMIT);
 }
 
-// Works out which chats to search for one account.
 async function resolveTargets(acct, chatIds, chatNames) {
   if (!chatIds.length && !chatNames.length) {
     const dialogs = await acct.client.getDialogs({ limit: MAX_DIALOGS });
@@ -386,7 +481,6 @@ async function resolveTargets(acct, chatIds, chatNames) {
   return { targets: [...targets.values()], targeted: true };
 }
 
-// Scans one chat for one account and returns up to `limit` matching messages.
 async function scanTarget(acct, target, limit, senders, scanLimit) {
   const run = async (peer) => {
     const matched = [];
@@ -415,7 +509,6 @@ async function scanTarget(acct, target, limit, senders, scanLimit) {
   return { examined, chat: { chatId: target.key, title, accountLabel: acct.label }, messages };
 }
 
-// Searches the chats for one account.
 async function searchAccount(acct, { chatIds, chatNames, limit, senders }) {
   const { targets, targeted } = await resolveTargets(acct, chatIds, chatNames);
 
@@ -441,8 +534,6 @@ async function searchAccount(acct, { chatIds, chatNames, limit, senders }) {
   return { scanned, messages: collected, chats, errors };
 }
 
-// Searches one account, or all of them, and merges the results.
-// The same message seen by two accounts in one group is returned once.
 async function searchHistory(which, opts) {
   const list = which === 'all' ? accounts : [which];
   const collected = [];
@@ -477,7 +568,7 @@ async function searchHistory(which, opts) {
   return { count: messages.length, scanned, messages, chats, errors };
 }
 
-/* ------------------------- incoming -> n8n webhook ------------------------- */
+/* ------------------------- outbound -> n8n webhook ------------------------- */
 
 async function postToN8n(payload) {
   if (!N8N_WEBHOOK_URL) return;
@@ -500,14 +591,14 @@ async function postToN8n(payload) {
   }
 }
 
-// New message -> { type: "text", accountLabel, accountId, ...message }
-// Sent for every chat, so normal messages keep flowing even when tracking is limited.
+// New message -> { type: "text", ... }
 async function onNewMessage(acct, event) {
   try {
     const m = event.message;
     const title = await chatTitleOf(m);
     const summary = summarize(acct, m, title);
-    remember(acct, summary); // only stored if the chat is tracked
+    remember(acct, summary);      // only stored if the chat is tracked
+    keepMedia(acct, m, summary);  // background; not awaited
     await postToN8n({ type: 'text', ...summary });
   } catch (e) {
     console.error(`[${acct.label}] onNewMessage error:`, e);
@@ -523,7 +614,7 @@ const snapshot = (s) => ({
   mediaType: s.mediaType,
 });
 
-// Edited message -> { type: "edited", accountLabel, accountId, before, after }
+// Edited message -> { type: "edited", before, after }
 async function onRawEdit(acct, update) {
   try {
     const raw = update.message;
@@ -560,7 +651,7 @@ async function onRawEdit(acct, update) {
   }
 }
 
-// Deleted messages -> { type: "deleted", accountLabel, accountId, ... }
+// Deleted messages -> { type: "deleted", ... }
 async function onRawDelete(acct, update) {
   try {
     const peerId =
@@ -575,6 +666,7 @@ async function onRawDelete(acct, update) {
 
 async function reportDeleted(acct, peerId, rawIds) {
   if (peerId && !isTracked(acct, peerId)) return;
+  sweepCache();
 
   const detectedAt = nowWAT();
 
@@ -602,14 +694,20 @@ async function reportDeleted(acct, peerId, rawIds) {
     // Chat unknown, nothing cached, and tracking is on: can't confirm the chat is tracked, skip.
     if (!peerId && acct.tracked.size && !original && !candidates) continue;
 
-    if (original) messageCache.delete(cacheKey(acct.key, original.chatId, original.messageId));
+    // Keep the entry: its content and media stay available for CACHE_TTL_MINUTES after deletion.
+    if (original) {
+      original.deletedAt = Date.now();
+      original.expiresAt = Math.max(original.expiresAt, Date.now() + CACHE_TTL_MS);
+    }
+
+    const chatOut = peerId || original?.chatId || null;
 
     await postToN8n({
       type: 'deleted',
       accountLabel: acct.label,
       accountId: acct.id,
       messageId,
-      chatId: peerId || original?.chatId || null,
+      chatId: chatOut,
       chatTitle: original?.chatTitle ?? null,
       chatInferred: !peerId && !!original,
       detectedAt,
@@ -623,9 +721,185 @@ async function reportDeleted(acct, peerId, rawIds) {
             mediaType: original.mediaType,
           }
         : null,
+      media: original?.mediaFile
+        ? {
+            fileName: original.mediaFile.fileName,
+            mimeType: original.mediaFile.mimeType,
+            size: original.mediaFile.size,
+            url: SELF_URL && chatOut
+              ? `${SELF_URL.replace(/\/$/, '')}/cached-media?chatId=${encodeURIComponent(chatOut)}&messageId=${messageId}&account=${encodeURIComponent(acct.label)}`
+              : null,
+            availableUntil: toWATIso(Math.floor(original.expiresAt / 1000)),
+          }
+        : null,
       candidates,
     });
   }
+}
+
+/* ------------------------------ chat lookup ------------------------------ */
+
+const MAX_CHAT_RESULTS = 10; // chats returned per name search (member counts cost one request each)
+
+function chatTypeOf(entity) {
+  switch (entity?.className) {
+    case 'User':
+      return 'private';
+    case 'Chat':
+      return 'group';
+    case 'Channel':
+      return entity.megagroup ? 'supergroup' : 'channel';
+    default:
+      return 'unknown';
+  }
+}
+
+// Adds description and member count when Telegram allows it. On failure both stay null.
+async function chatExtras(acct, d) {
+  const type = chatTypeOf(d.entity);
+  let description = null;
+  let memberCount = null;
+  try {
+    if (type === 'supergroup' || type === 'channel') {
+      const full = await acct.client.invoke(
+        new Api.channels.GetFullChannel({ channel: d.inputEntity }),
+      );
+      description = full.fullChat?.about || null;
+      memberCount = full.fullChat?.participantsCount ?? null;
+    } else if (type === 'group') {
+      const full = await acct.client.invoke(
+        new Api.messages.GetFullChat({ chatId: d.entity.id }),
+      );
+      description = full.fullChat?.about || null;
+      memberCount = full.fullChat?.participants?.participants?.length ?? null;
+    }
+  } catch (_) {}
+  return { type, description, memberCount };
+}
+
+// Finds dialogs whose title contains the name, ignoring font style. Exact matches come first.
+async function findChats(acct, name) {
+  const needle = normalizeText(name);
+  const dialogs = await acct.client.getDialogs({ limit: MAX_NAME_LOOKUP });
+  const hits = [];
+  for (const d of dialogs) {
+    const rawTitle = d.title || d.name || '';
+    if (!rawTitle || !d.inputEntity) continue;
+    const title = normalizeText(rawTitle);
+    if (title.includes(needle)) hits.push({ d, exact: title === needle });
+  }
+  hits.sort((a, b) => Number(b.exact) - Number(a.exact));
+  return hits.map((h) => h.d);
+}
+
+async function describeDialog(acct, d) {
+  const extras = await chatExtras(acct, d);
+  const chatId = String(d.id);
+  return {
+    accountLabel: acct.label,
+    accountId: acct.id,
+    chatId,
+    title: d.title || d.name || null,
+    username: d.entity?.username || null,
+    type: extras.type,
+    description: extras.description,
+    memberCount: extras.memberCount,
+    unreadCount: d.unreadCount ?? 0,
+    lastMessageAt: toWATIso(d.date),
+    tracked: isTracked(acct, chatId),
+  };
+}
+
+async function lookupChats(acct, name) {
+  const hits = await findChats(acct, name);
+  const matches = [];
+  for (const d of hits.slice(0, MAX_CHAT_RESULTS)) {
+    matches.push(await describeDialog(acct, d));
+  }
+  return { totalMatches: hits.length, matches };
+}
+
+// chatId -> the same shape as name results. Checks recent dialogs first, then asks Telegram directly.
+async function lookupChatById(acct, chatId) {
+  const target = bareChatId(chatId);
+  const dialogs = await acct.client.getDialogs({ limit: MAX_NAME_LOOKUP });
+  const d = dialogs.find((x) => x.inputEntity && bareChatId(String(x.id)) === target);
+  if (d) return { totalMatches: 1, matches: [await describeDialog(acct, d)] };
+
+  try {
+    const entity = await withPeer(acct, chatId, (peer) => acct.client.getEntity(peer));
+    const title =
+      entity.title || [entity.firstName, entity.lastName].filter(Boolean).join(' ') || null;
+    return {
+      totalMatches: 1,
+      matches: [{
+        accountLabel: acct.label,
+        accountId: acct.id,
+        chatId,
+        title,
+        username: entity.username || null,
+        type: chatTypeOf(entity),
+        description: null,
+        memberCount: null,
+        unreadCount: null,
+        lastMessageAt: null,
+        tracked: isTracked(acct, chatId),
+      }],
+    };
+  } catch (_) {
+    return { totalMatches: 0, matches: [] };
+  }
+}
+
+/* ------------------------------ message detail ------------------------------ */
+
+function mediaDetails(m) {
+  const type = mediaType(m);
+  if (!type) return null;
+  return {
+    type,
+    fileName: m.file?.name || null,
+    mimeType: m.file?.mimeType || (m.photo ? 'image/jpeg' : null),
+    size: m.file?.size ? Number(m.file.size) : null,
+    durationSeconds: m.file?.duration ?? null,
+    width: m.file?.width ?? null,
+    height: m.file?.height ?? null,
+  };
+}
+
+// Full detail for one message: media, the message it replies to, and other fields.
+async function messageDetail(acct, m) {
+  const title = await chatTitleOf(m);
+  const base = summarize(acct, m, title);
+
+  let replyTo = null;
+  if (m.replyTo?.replyToMsgId) {
+    try {
+      const parent = await m.getReplyMessage();
+      if (parent) {
+        replyTo = {
+          ...summarize(acct, parent, title),
+          media: mediaDetails(parent),
+          available: true,
+        };
+      }
+    } catch (_) {}
+    if (!replyTo) {
+      replyTo = { messageId: m.replyTo.replyToMsgId, available: false };
+    }
+  }
+
+  return {
+    ...base,
+    media: mediaDetails(m),
+    replyTo,
+    isEdited: !!m.editDate,
+    editedAt: toWATIso(m.editDate),
+    views: m.views ?? null,
+    forwards: m.forwards ?? null,
+    pinned: !!m.pinned,
+    albumId: m.groupedId ? String(m.groupedId) : null,
+  };
 }
 
 /* --------------------------------- HTTP API --------------------------------- */
@@ -682,7 +956,12 @@ app.get('/download', async (req, res) => {
     const name = msg.file?.name || `${msg.id}${ext}`;
 
     if (format === 'base64') {
-      return res.json({ accountLabel: acct.label, fileName: name, mimeType: mime, base64: buffer.toString('base64') });
+      return res.json({
+        accountLabel: acct.label,
+        fileName: name,
+        mimeType: mime,
+        base64: buffer.toString('base64'),
+      });
     }
     res.set({
       'Content-Type': mime,
@@ -694,6 +973,29 @@ app.get('/download', async (req, res) => {
     console.error('/download error:', e);
     res.status(500).json({ error: e.message });
   }
+});
+
+// GET /cached-media?chatId=...&messageId=...[&account=label]
+// Serves media kept for a tracked message, including after it was deleted (within the retention window).
+app.get('/cached-media', (req, res) => {
+  const { chatId, messageId, account } = req.query;
+  const acct = pickAccount(account);
+  if (!acct) return unknownAccount(res, account);
+  if (!chatId || !messageId) {
+    return res.status(400).json({ error: 'chatId and messageId are required' });
+  }
+
+  const entry = findCachedForMedia(acct, String(chatId), String(messageId));
+  if (!entry?.mediaFile) {
+    return res.status(404).json({
+      error: 'no cached media for this message (not seen, not media, or past the retention window)',
+    });
+  }
+
+  res.type(entry.mediaFile.mimeType);
+  res.download(entry.mediaFile.path, entry.mediaFile.fileName, (err) => {
+    if (err && !res.headersSent) res.status(500).json({ error: err.message });
+  });
 });
 
 // POST /send  { chatId, text, replyTo?, account? }   (chatId can also be "me" or a @username)
@@ -715,15 +1017,29 @@ app.post('/send', async (req, res) => {
   }
 });
 
-// GET /messages?chatId=...&limit=20[&account=label]
+// GET /messages?chatId=...[&messageId=...][&limit=20][&account=label]
+// Without messageId: recent messages, newest first.
+// With messageId: that one message with media details, the message it replies to, and other fields.
 app.get('/messages', async (req, res) => {
   try {
-    const { chatId, account } = req.query;
+    const { chatId, messageId, account } = req.query;
     const acct = pickAccount(account);
     if (!acct) return unknownAccount(res, account);
-    const limit = Math.min(Number(req.query.limit) || 20, 100);
     if (!chatId) return res.status(400).json({ error: 'chatId is required' });
 
+    if (messageId !== undefined) {
+      if (!NUMERIC_ID_RE.test(String(messageId))) {
+        return res.status(400).json({ error: 'messageId must be numeric' });
+      }
+      const msg = await getMessage(acct, chatId, messageId);
+      if (!msg) return res.status(404).json({ error: 'message not found' });
+
+      const detail = await messageDetail(acct, msg);
+      remember(acct, detail);
+      return res.json({ ok: true, accountLabel: acct.label, message: detail });
+    }
+
+    const limit = Math.min(Number(req.query.limit) || 20, 100);
     const msgs = await withPeer(acct, chatId, (peer) => acct.client.getMessages(peer, { limit }));
     const out = msgs.map((m) => summarize(acct, m));
     out.forEach((s) => remember(acct, s));
@@ -739,7 +1055,7 @@ app.get('/messages', async (req, res) => {
 //   account:   label (or Telegram ID) of one account, or "all". Default: the first account.
 //   chatId:    one numeric chat ID                       -> that chat only
 //   chatIds:   array of numeric chat IDs                 -> only those chats
-//   chatNames: array of strings, case-insensitive match  -> chats whose title contains any of them
+//   chatNames: array of strings, matched ignoring case and font style
 //   senderIds: array of numeric Telegram user IDs        -> only messages from those users
 //   limit:     number of messages to return (default 20, max 500)
 app.post('/history', async (req, res) => {
@@ -792,6 +1108,55 @@ app.post('/history', async (req, res) => {
   }
 });
 
+// GET /chat?name=...  or  GET /chat?chatId=...       [&account=label|all]
+// Give either name (finds chats by title) or chatId (returns that chat's name and details).
+app.get('/chat', async (req, res) => {
+  const name = String(req.query.name || '').trim();
+  const chatId = String(req.query.chatId || '').trim();
+
+  if (!name && !chatId) return res.status(400).json({ error: 'provide name or chatId' });
+  if (name && chatId) return res.status(400).json({ error: 'use either name or chatId, not both' });
+  if (chatId && !NUMERIC_ID_RE.test(chatId)) {
+    return res.status(400).json({ error: 'chatId must be a numeric Telegram ID' });
+  }
+
+  let which;
+  if (req.query.account === 'all') {
+    which = accounts;
+  } else {
+    const acct = pickAccount(req.query.account);
+    if (!acct) return unknownAccount(res, req.query.account);
+    which = [acct];
+  }
+
+  const matches = [];
+  const errors = [];
+  let totalMatches = 0;
+
+  for (const acct of which) {
+    try {
+      const r = name ? await lookupChats(acct, name) : await lookupChatById(acct, chatId);
+      totalMatches += r.totalMatches;
+      matches.push(...r.matches);
+    } catch (e) {
+      console.error(`[${acct.label}] chat lookup failed:`, e.message);
+      errors.push({ accountLabel: acct.label, error: e.message });
+    }
+  }
+
+  res.json({
+    ok: true,
+    mode: name ? 'name' : 'chatId',
+    query: name || chatId,
+    count: matches.length,
+    totalMatches,
+    truncated: totalMatches > matches.length,
+    matches,
+    errors,
+  });
+});
+
+/* ------------------------------ watchdog ------------------------------ */
 // Checks each account every minute. If one stays disconnected for 2 minutes,
 // the process exits so the container restart policy brings it back with a fresh connection.
 const WATCHDOG_INTERVAL_MS = 60 * 1000;
@@ -804,7 +1169,6 @@ function startWatchdog() {
       let healthy = false;
       try {
         if (acct.client.connected) {
-          // A cheap request that fails if the socket is dead.
           await acct.client.invoke(new Api.updates.GetState());
           healthy = true;
         }
@@ -831,139 +1195,6 @@ function startWatchdog() {
     }
   }, WATCHDOG_INTERVAL_MS);
 }
-
-/* ------------------------------ chat lookup ------------------------------ */
-
-const MAX_CHAT_RESULTS = 10; // chats returned per request (member counts cost one Telegram request each)
-
-// Telegram entity -> readable chat type
-function chatTypeOf(entity) {
-  switch (entity?.className) {
-    case 'User':
-      return 'private';
-    case 'Chat':
-      return 'group';
-    case 'Channel':
-      return entity.megagroup ? 'supergroup' : 'channel';
-    default:
-      return 'unknown';
-  }
-}
-
-// Adds description and member count when Telegram allows it. On failure both stay null.
-async function chatExtras(acct, d) {
-  const type = chatTypeOf(d.entity);
-  let description = null;
-  let memberCount = null;
-  try {
-    if (type === 'supergroup' || type === 'channel') {
-      const full = await acct.client.invoke(
-        new Api.channels.GetFullChannel({ channel: d.inputEntity }),
-      );
-      description = full.fullChat?.about || null;
-      memberCount = full.fullChat?.participantsCount ?? null;
-    } else if (type === 'group') {
-      const full = await acct.client.invoke(
-        new Api.messages.GetFullChat({ chatId: d.entity.id }),
-      );
-      description = full.fullChat?.about || null;
-      memberCount = full.fullChat?.participants?.participants?.length ?? null;
-    }
-  } catch (_) {}
-  return { type, description, memberCount };
-}
-
-// Makes titles and search text comparable. Maps styled letters (bold, italic, script,
-// double-struck, circled, squared, fullwidth) to plain letters, removes accents,
-// combining marks and zero-width characters, and lowercases.
-function normalizeText(s) {
-  return String(s || '')
-    .normalize('NFKC')
-    .normalize('NFKD')
-    .replace(/\p{M}/gu, '')                  // accents and combining decorations
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')   // zero-width characters
-    .normalize('NFKC')
-    .toLowerCase();
-}
-
-// Finds dialogs whose title contains the name, ignoring font style. Exact matches come first.
-async function findChats(acct, name) {
-  const needle = normalizeText(name);
-  const dialogs = await acct.client.getDialogs({ limit: MAX_NAME_LOOKUP });
-  const hits = [];
-  for (const d of dialogs) {
-    const rawTitle = d.title || d.name || '';
-    if (!rawTitle || !d.inputEntity) continue;
-    const title = normalizeText(rawTitle);
-    if (title.includes(needle)) hits.push({ d, exact: title === needle });
-  }
-  hits.sort((a, b) => Number(b.exact) - Number(a.exact));
-  return hits.map((h) => h.d);
-}
-
-async function lookupChats(acct, name) {
-  const hits = await findChats(acct, name);
-  const matches = [];
-  for (const d of hits.slice(0, MAX_CHAT_RESULTS)) {
-    const chatId = String(d.id);
-    const extras = await chatExtras(acct, d);
-    matches.push({
-      accountLabel: acct.label,
-      accountId: acct.id,
-      chatId,
-      title: d.title || d.name || null,
-      username: d.entity?.username || null,
-      type: extras.type,
-      description: extras.description,
-      memberCount: extras.memberCount,
-      unreadCount: d.unreadCount ?? 0,
-      lastMessageAt: toWATIso(d.date),
-      tracked: isTracked(acct, chatId), // true for every chat when TRACKED_CHAT_IDS is empty
-    });
-  }
-  return { totalMatches: hits.length, matches };
-}
-
-// GET /chat?name=...[&account=label|all]
-// Finds chats whose title contains the name and returns their details.
-app.get('/chat', async (req, res) => {
-  const name = String(req.query.name || '').trim();
-  if (!name) return res.status(400).json({ error: 'name is required' });
-
-  let which;
-  if (req.query.account === 'all') {
-    which = accounts;
-  } else {
-    const acct = pickAccount(req.query.account);
-    if (!acct) return unknownAccount(res, req.query.account);
-    which = [acct];
-  }
-
-  const matches = [];
-  const errors = [];
-  let totalMatches = 0;
-
-  for (const acct of which) {
-    try {
-      const r = await lookupChats(acct, name);
-      totalMatches += r.totalMatches;
-      matches.push(...r.matches);
-    } catch (e) {
-      console.error(`[${acct.label}] chat lookup failed:`, e.message);
-      errors.push({ accountLabel: acct.label, error: e.message });
-    }
-  }
-
-  res.json({
-    ok: true,
-    query: name,
-    count: matches.length,
-    totalMatches,
-    truncated: totalMatches > matches.length,
-    matches,
-    errors,
-  });
-});
 
 /* ---------------------------------- boot ---------------------------------- */
 
@@ -1000,6 +1231,7 @@ app.get('/chat', async (req, res) => {
 
   // Fill the cache in the background so the server starts answering right away.
   for (const acct of accounts) prefillCache(acct);
+
   startWatchdog();
 
   const server = app.listen(Number(PORT), () => console.log(`HTTP API listening on :${PORT}`));
