@@ -614,7 +614,89 @@ async function handleNewMessage(acct, m, recovered) {
   const summary = summarize(acct, m, title);
   remember(acct, summary);      // only stored if the chat is tracked
   keepMedia(acct, m, summary);  // background; not awaited
+  if (hasAlbum(m)) return bufferAlbumItem(acct, m, summary, recovered);
   await postToN8n({ type: 'text', recovered, ...summary });
+}
+
+/* ------------------------------ album grouping ------------------------------ */
+// Telegram sends a multi-photo album as separate messages sharing a groupedId, and the
+// caption sits on only one of them. Items are buffered and sent as one webhook once no
+// new item has arrived for ALBUM_WAIT_MS.
+
+const ALBUM_WAIT_MS = Number(env.ALBUM_WAIT_MS) || 2000;
+const albumBuffers = new Map(); // "accountKey:chatId:albumId" -> buffered album
+
+const hasAlbum = (m) => !!m.groupedId && String(m.groupedId) !== '0';
+
+function bufferAlbumItem(acct, m, summary, recovered) {
+  const albumId = String(m.groupedId);
+  const key = `${acct.key}:${bareChatId(summary.chatId)}:${albumId}`;
+
+  let buf = albumBuffers.get(key);
+  if (!buf) {
+    buf = {
+      acct,
+      albumId,
+      chatId: summary.chatId,
+      chatTitle: summary.chatTitle,
+      items: [],
+      recovered: false,
+      timer: null,
+    };
+    albumBuffers.set(key, buf);
+  }
+
+  buf.items.push(summary);
+  buf.recovered = buf.recovered || recovered;
+  clearTimeout(buf.timer);
+  buf.timer = setTimeout(() => flushAlbum(key), ALBUM_WAIT_MS);
+}
+
+async function flushAlbum(key) {
+  const buf = albumBuffers.get(key);
+  if (!buf) return;
+  albumBuffers.delete(key);
+
+  const { acct } = buf;
+  const items = [...buf.items].sort((a, b) => a.messageId - b.messageId);
+
+  try {
+    // A single message in an album is sent as a normal text event.
+    if (items.length === 1) {
+      await postToN8n({ type: 'text', recovered: buf.recovered, ...items[0] });
+      return;
+    }
+
+    const caption = items.find((i) => i.text) || null;
+    const first = items[0];
+
+    await postToN8n({
+      type: 'album',
+      accountLabel: acct.label,
+      accountId: acct.id,
+      albumId: buf.albumId,
+      chatId: buf.chatId,
+      chatTitle: buf.chatTitle,
+      recovered: buf.recovered,
+      senderId: first.senderId,
+      out: first.out,
+      sentAt: first.sentAt,
+      text: caption ? caption.text : '',
+      captionMessageId: caption ? caption.messageId : null,
+      count: items.length,
+      items: items.map((i) => ({
+        messageId: i.messageId,
+        sentAt: i.sentAt,
+        mediaType: i.mediaType,
+        fileName: i.fileName,
+        mimeType: i.mimeType,
+        fileSize: i.fileSize,
+        downloadUrl: i.downloadUrl,
+      })),
+    });
+  } catch (e) {
+    console.error(`[${acct.label}] album flush error:`, e);
+  }
 }
 
 // Live new message -> { type: "text", recovered: false, ... }
